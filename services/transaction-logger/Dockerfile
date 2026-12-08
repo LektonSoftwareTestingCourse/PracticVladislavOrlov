@@ -15,7 +15,7 @@ RUN --mount=type=cache,target=/root/.m2,sharing=locked \
 FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
 
-COPY --from=build /app/transaction-logger/target/transaction-logger-*.jar app.jar
+COPY --from=build /app/transaction-logger/target/transaction-logger-*-exec.jar app.jar
 
 EXPOSE 8080
 

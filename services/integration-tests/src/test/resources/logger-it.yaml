@@ -1,0 +1,23 @@
+server:
+  port: 0
+
+websocket:
+  allowed-origins: http://localhost:3000
+  ping-interval-ms: 30000
+
+spring:
+  rabbitmq:
+    host: localhost
+    port: 5672
+    username: smp
+    password: smp
+  datasource:
+    url: jdbc:postgresql://localhost:1/x
+    username: x
+    password: x
+  jpa:
+    hibernate:
+      ddl-auto: update
+    open-in-view: false
+  flyway:
+    enabled: false
