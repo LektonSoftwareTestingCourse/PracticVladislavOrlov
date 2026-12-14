@@ -69,6 +69,9 @@ public class DeadLetterQueueE2eTest extends BaseE2eTest {
         return RestAssured
                 .given()
                 .baseUri(RMQ_MGMT)
+                // urlEncodingEnabled(false): передаём %2F (vhost "/") как есть,
+                // иначе RestAssured декодирует его в "/" и путь ломается (404).
+                .urlEncodingEnabled(false)
                 .auth()
                 .preemptive()
                 .basic(RMQ_USER, RMQ_PASSWORD)
@@ -83,6 +86,7 @@ public class DeadLetterQueueE2eTest extends BaseE2eTest {
         Response response = RestAssured
                 .given()
                 .baseUri(RMQ_MGMT)
+                .urlEncodingEnabled(false)
                 .auth()
                 .preemptive()
                 .basic(RMQ_USER, RMQ_PASSWORD)

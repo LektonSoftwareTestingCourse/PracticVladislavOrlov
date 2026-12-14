@@ -54,7 +54,7 @@ public abstract class BaseE2eTest {
      * @return PAN созданной карты (16 цифр)
      */
     protected static String createCard(long initialBalance) {
-        String cardholderName = "E2E TEST " + randomHex(6);
+        String cardholderName = "SCENARIO TEST " + randomUppercase(6);
         String body = "{"
                 + "\"bin\":\"" + BIN + "\","
                 + "\"cardholderName\":\"" + cardholderName + "\","
@@ -63,22 +63,7 @@ public abstract class BaseE2eTest {
                 + "\"monthlyLimit\":" + DEFAULT_MONTHLY_LIMIT + ","
                 + "\"initialBalance\":" + initialBalance
                 + "}";
-
-        Response response = RestAssured
-                .given()
-                .baseUri(GATEWAY)
-                .contentType("application/json")
-                .body(body)
-                .when()
-                .post("/api/cards");
-
-        String pan = response.jsonPath().getString("pan");
-        if (pan == null || pan.length() != 16) {
-            throw new IllegalStateException(
-                    "Card creation failed. status=" + response.getStatusCode()
-                            + " body=" + response.getBody().asString());
-        }
-        return pan;
+        return postCard(body);
     }
 
     /**
@@ -90,7 +75,7 @@ public abstract class BaseE2eTest {
      * @return PAN созданной карты
      */
     protected static String createCard(long initialBalance, long dailyLimit, long monthlyLimit) {
-        String cardholderName = "E2E LIMIT " + randomHex(6);
+        String cardholderName = "SCENARIO LIMIT " + randomUppercase(6);
         String body = "{"
                 + "\"bin\":\"" + BIN + "\","
                 + "\"cardholderName\":\"" + cardholderName + "\","
@@ -99,7 +84,10 @@ public abstract class BaseE2eTest {
                 + "\"monthlyLimit\":" + monthlyLimit + ","
                 + "\"initialBalance\":" + initialBalance
                 + "}";
+        return postCard(body);
+    }
 
+    private static String postCard(String body) {
         Response response = RestAssured
                 .given()
                 .baseUri(GATEWAY)
@@ -120,8 +108,8 @@ public abstract class BaseE2eTest {
     /**
      * Отправляет авторизацию через Gateway (как реальный клиент).
      *
-     * @param pan        номер карты
-     * @param amount     сумма в копейках
+     * @param pan    номер карты
+     * @param amount сумма в копейках
      * @return HTTP-ответ Gateway
      */
     protected static Response authorize(String pan, long amount) {
@@ -241,8 +229,17 @@ public abstract class BaseE2eTest {
         return DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD);
     }
 
-    private static String randomHex(int length) {
-        return Long.toHexString(Double.doubleToLongBits(Math.random())).substring(0, length);
+    /**
+     * Генерирует строку из {@code length} случайных заглавных букв A–Z.
+     * Card Management валидирует cardholderName: только заглавные буквы,
+     * пробелы, апостроф, точка и дефис — цифры и строчные не допускаются.
+     */
+    private static String randomUppercase(int length) {
+        StringBuilder sb = new StringBuilder(length);
+        for (int i = 0; i < length; i++) {
+            sb.append((char) ('A' + (int) (Math.random() * 26)));
+        }
+        return sb.toString();
     }
 
     private static String env(String key, String def) {
