@@ -39,9 +39,10 @@ public class LimitExceededE2eTest extends BaseE2eTest {
         Response response = authorize(pan, AMOUNT);
 
         assertEquals(response.getStatusCode(), 200, "Gateway должен вернуть 200");
-        assertEquals(response.jsonPath().getString("status"), "DECLINED", "Ожидали DECLINED");
+        assertEquals(response.jsonPath().getString("status"), "DECLINED",
+                "Ожидали DECLINED. " + responseDiagnostics(response));
         assertEquals(response.jsonPath().getString("responseCode"), "61",
-                "Ожидали responseCode 61 (Exceeds Amount Limit)");
+                "Ожидали responseCode 61 (Exceeds Amount Limit). " + responseDiagnostics(response));
 
         // Звено 2 (данные): баланс и счётчики лимитов не изменились, резерва нет.
         assertEquals(readBalance(pan), balanceBefore, "Баланс не должен измениться");

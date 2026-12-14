@@ -33,7 +33,8 @@ public class RollbackE2eTest extends BaseE2eTest {
 
         // Покупка APPROVED.
         Response purchase = authorize(pan, AMOUNT);
-        assertEquals(purchase.jsonPath().getString("status"), "APPROVED", "Покупка должна быть APPROVED");
+        assertEquals(purchase.jsonPath().getString("status"), "APPROVED",
+                "Покупка должна быть APPROVED. " + responseDiagnostics(purchase));
         String rrn = purchase.jsonPath().getString("rrn");
         assertEquals(rrn == null || rrn.isEmpty(), false, "rrn не должен быть пустым");
 
