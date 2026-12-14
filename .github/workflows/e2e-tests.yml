@@ -1,0 +1,132 @@
+name: E2E tests (practice 7)
+
+# Сквозной прогон E2E-набора практики 7. Две независимые джобы:
+#
+#   1) normal-build — поднимает ОБЫЧНУЮ сборку (docker compose up -d --build),
+#      гоняет набор и должна быть зелёной. Это и есть требуемая в задании
+#      демонстрация CI (Часть Б).
+#
+#   2) broken-build — поднимает сборку с внесёнными дефектами
+#      (docker-compose.practice-7-bugs.yml), гоняет тот же набор. Здесь часть
+#      сценариев ПАДАЕТ — это и есть находки для баг-репортов (Часть В).
+#      Джоба использует continue-on-error: true, чтобы красные отчёты
+#      выкладывались как артефакты, но весь пайплайн не становился красным
+#      (обычная сборка остаётся зелёной).
+#
+# broken-build требует доступа к образам ghcr.io/lektonsoftwaretestingcourse/
+# smp-*:practice-7-bugs (registry эталонного репозитория курса). Если образы
+# приватные — в Actions они не подтянутся, и Часть В выполняется локально.
+#
+# Обе джобы запускаются: на push в practice-7 (paths по коду тестов), на PR
+# в main и вручную через workflow_dispatch.
+on:
+  push:
+    branches:
+      - practice-7
+    paths:
+      - 'services/e2e-tests/**'
+      - 'services/common/**'
+      - 'docker-compose.yaml'
+      - 'docker-compose.practice-7-bugs.yml'
+      - '.env.example'
+      - '.github/workflows/e2e-tests.yml'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: e2e-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------- Часть Б: обычная сборка (обязана быть зелёной) ----------------
+  normal-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare .env
+        run: cp .env.example .env
+
+      # Поднимаем обычный стек. BuildKit кэширует слои между прогонами.
+      - name: Build and start the normal SMP stack
+        run: docker compose up -d --build
+
+      # Дожидаемся готовности Gateway без sleep-пауз (healthcheck-ретраи уже
+      # настроены в docker-compose; здесь дополнительный HTTP-поллинг).
+      - name: Wait for Gateway readiness
+        run: |
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/health \
+              --connect-timeout 2 || true)
+            if [ "$code" = "200" ]; then
+              echo "Gateway is ready (HTTP $code)"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "Gateway did not become ready in time"
+          docker compose ps
+          exit 1
+
+      - name: Run E2E tests on normal build
+        run: mvn -B -f services/pom.xml -P e2e-tests test
+
+      - name: Upload E2E reports (normal build)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-reports-normal
+          path: services/e2e-tests/target/surefire-reports
+          if-no-files-found: ignore
+
+  # ---------------- Часть В: сборка с дефектами (ожидаются падения) ----------------
+  broken-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare .env
+        run: cp .env.example .env
+
+      # Останавливаем любую ранее запущенную сборку с очисткой данных.
+      - name: Tear down previous stack
+        run: docker compose down -v || true
+
+      # Поднимаем сборку с внесёнными дефектами (образы practice-7-bugs из GHCR).
+      - name: Build and start the broken SMP stack (practice-7-bugs)
+        run: |
+          docker compose -f docker-compose.yaml \
+            -f docker-compose.practice-7-bugs.yml up -d
+
+      - name: Wait for Gateway readiness
+        run: |
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/health \
+              --connect-timeout 2 || true)
+            if [ "$code" = "200" ]; then
+              echo "Gateway is ready (HTTP $code)"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "Gateway did not become ready in time"
+          docker compose ps
+          exit 1
+
+      # Ожидаемо падает на дефектах; continue-on-error держит пайплайн зелёным.
+      - name: Run E2E tests on broken build (expected failures)
+        run: mvn -B -f services/pom.xml -P e2e-tests test || true
+
+      - name: Upload E2E reports (broken build)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-reports-broken
+          path: services/e2e-tests/target/surefire-reports
+          if-no-files-found: ignore
