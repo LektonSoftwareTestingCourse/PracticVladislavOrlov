@@ -51,9 +51,9 @@ public class ApprovedPurchaseE2eTest extends BaseE2eTest {
         assertNotNull(authCode, "authCode генерируется при APPROVED");
 
         // Звено 2 (данные): баланс уменьшился ровно на сумму, лимит вырос, резерв создан.
-        assertEquals(readBalance(pan), balanceBefore.subtract(BigDecimal.valueOf(AMOUNT)),
+        assertDecimalEquals(balanceBefore.subtract(BigDecimal.valueOf(AMOUNT)), readBalance(pan),
                 "Баланс должен уменьшиться ровно на сумму");
-        assertEquals(readDailyLimitUsage(pan), BigDecimal.valueOf(AMOUNT),
+        assertDecimalEquals(BigDecimal.valueOf(AMOUNT), readDailyLimitUsage(pan),
                 "daily_amount в limit_usage должен вырасти на сумму");
         assertEquals(countReservations(pan), 1, "Должен быть создан резерв");
 

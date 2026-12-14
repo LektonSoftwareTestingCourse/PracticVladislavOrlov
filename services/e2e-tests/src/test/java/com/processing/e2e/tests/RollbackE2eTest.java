@@ -49,7 +49,7 @@ public class RollbackE2eTest extends BaseE2eTest {
         assertEquals(rollback.getStatusCode(), 200, "Первый rollback должен вернуть 200");
 
         // Звено 2 (данные) — баланс восстановлен.
-        assertEquals(readBalance(pan), balanceBefore,
+        assertDecimalEquals(balanceBefore, readBalance(pan),
                 "Баланс должен восстановиться до значения до покупки");
         assertEquals(countRollbacks(pan), 1, "Должна быть одна запись в reservation_rollbacks");
 
@@ -57,7 +57,7 @@ public class RollbackE2eTest extends BaseE2eTest {
         Response repeat = rollback(pan, rrn, AMOUNT);
         assertEquals(repeat.getStatusCode(), 409,
                 "Повтор rollback по тому же rrn должен вернуть 409 (уже возвращено)");
-        assertEquals(readBalance(pan), balanceBefore,
+        assertDecimalEquals(balanceBefore, readBalance(pan),
                 "Повтор не должен возвращать деньги дважды");
         assertEquals(countRollbacks(pan), 1, "Запись rollback не должна задваиваться");
     }

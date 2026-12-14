@@ -9,8 +9,9 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.time.LocalDate;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.testng.Assert.fail;
 
 /**
  * Базовый класс E2E-сценариев практики 7.
@@ -45,7 +46,8 @@ public abstract class BaseE2eTest {
     protected static final long DEFAULT_MONTHLY_LIMIT = 2_000_000_000L;
 
     /** Счётчик для генерации уникальных STAN и terminalId. */
-    private static final AtomicInteger SEQ = new AtomicInteger(1_000_000);
+    private static final AtomicInteger SEQ = new AtomicInteger(1);
+    private static final AtomicInteger TERMINAL_SEQ = new AtomicInteger(1_000);
 
     /**
      * Создаёт карту через Gateway с балансом {@code initialBalance} и возвращает PAN.
@@ -135,14 +137,14 @@ public abstract class BaseE2eTest {
                 .post("/api/transactions");
     }
 
-    /** Генерирует уникальный 6-значный STAN. */
+    /** Генерирует уникальный 6-значный STAN (000001..999999). */
     protected static String uniqueStan() {
         return String.format("%06d", SEQ.getAndIncrement());
     }
 
     /** Генерирует уникальный terminalId (до 8 символов). */
     protected static String uniqueTerminalId() {
-        return "TERM" + (1_000 + (SEQ.getAndIncrement() % 8_999));
+        return "TERM" + TERMINAL_SEQ.getAndIncrement();
     }
 
     /**
@@ -155,6 +157,16 @@ public abstract class BaseE2eTest {
                 + " responseCode=" + response.jsonPath().getString("responseCode")
                 + " declineReason=" + response.jsonPath().getString("declineReason")
                 + " body=" + response.getBody().asString();
+    }
+
+    /**
+     * Сравнивает два {@link BigDecimal} по числовому значению (compareTo),
+     * игнорируя разницу масштаба (10000 vs 10000.00 считаются равными).
+     */
+    protected static void assertDecimalEquals(BigDecimal expected, BigDecimal actual, String message) {
+        if (expected == null ? actual != null : expected.compareTo(actual) != 0) {
+            fail(message + ": expected [" + expected + "] but found [" + actual + "]");
+        }
     }
 
     // ---------------- Звено «данные»: чтение из общей БД ----------------
@@ -180,11 +192,14 @@ public abstract class BaseE2eTest {
     }
 
     private static BigDecimal readUsage(String pan, String column) {
-        String sql = "SELECT " + column + " FROM limit_usage WHERE pan = ? AND usage_date = ?";
+        // Ищем самую свежую запись лимита по PAN. Authorization пишет usage_date
+        // из transmissionDateTime запроса (в UTC), поэтому фиксированный
+        // LocalDate.now() в часовом поясе хоста (напр. MSK) не совпадает с датой
+        // записи. PAN в сценарии уникален, поэтому свежая запись — именно наша.
+        String sql = "SELECT " + column + " FROM limit_usage WHERE pan = ? ORDER BY usage_date DESC LIMIT 1";
         try (Connection conn = connect();
              PreparedStatement st = conn.prepareStatement(sql)) {
             st.setString(1, pan);
-            st.setObject(2, LocalDate.now());
             try (ResultSet rs = st.executeQuery()) {
                 return rs.next() ? rs.getBigDecimal(column) : BigDecimal.ZERO;
             }

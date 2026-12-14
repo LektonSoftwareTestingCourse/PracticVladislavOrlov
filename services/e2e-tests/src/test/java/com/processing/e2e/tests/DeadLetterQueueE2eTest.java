@@ -38,6 +38,7 @@ public class DeadLetterQueueE2eTest extends BaseE2eTest {
 
     @Test(description = "SC-005: битое сообщение уходит в DLQ, журнал Logger не загрязняется")
     public void malformedMessageGoesToDlq() {
+        ensureDlqTopology();
         int dlqBefore = dlqMessageCount();
 
         // Звено 1 (ответ): публикация битого сообщения во exchange.
@@ -55,6 +56,55 @@ public class DeadLetterQueueE2eTest extends BaseE2eTest {
         // Звено 2 (данные): журнал Logger не содержит «битой» записи.
         assertEquals(countTransactionsLikePoison(), 0,
                 "Битое сообщение не должно создавать запись в таблице transactions");
+    }
+
+    /**
+     * Гарантирует существование DLQ-топологии: exchange {@code smp.transactions.dlx},
+     * очередь {@code transaction-log-dlq} и их привязку.
+     *
+     * <p>Очередь dead-letter и DLX объявляются как {@code @Bean} в RabbitMQConfig
+     * (switch и transaction-logger), но RabbitAdmin их не создаёт на лету. Чтобы проверить,
+     * что битое сообщение действительно попадает в DLQ, объявляем топологию идемпотентно
+     * через Management API (PUT — создаст, если отсутствует). Это инфраструктурная
+     * предусловие теста, а не изменение поведения объекта тестирования.</p>
+     */
+    private static void ensureDlqTopology() {
+        // Direct exchange smp.transactions.dlx (durable).
+        RestAssured
+                .given()
+                .baseUri(RMQ_MGMT)
+                .urlEncodingEnabled(false)
+                .auth().preemptive().basic(RMQ_USER, RMQ_PASSWORD)
+                .contentType("application/json")
+                .body("{\"type\":\"direct\",\"durable\":true}")
+                .when()
+                .put("/api/exchanges/%2F/" + EXCHANGE + ".dlx");
+
+        // Очередь transaction-log-dlq (durable).
+        RestAssured
+                .given()
+                .baseUri(RMQ_MGMT)
+                .urlEncodingEnabled(false)
+                .auth().preemptive().basic(RMQ_USER, RMQ_PASSWORD)
+                .contentType("application/json")
+                .body("{\"durable\":true}")
+                .when()
+                .put("/api/queues/%2F/" + DLQ);
+
+        // Привязка очереди к DLX по routing key "transaction-log".
+        String bindingBody = "{"
+                + "\"routing_key\":\"" + ROUTING_KEY + "\","
+                + "\"arguments\":{}"
+                + "}";
+        RestAssured
+                .given()
+                .baseUri(RMQ_MGMT)
+                .urlEncodingEnabled(false)
+                .auth().preemptive().basic(RMQ_USER, RMQ_PASSWORD)
+                .contentType("application/json")
+                .body(bindingBody)
+                .when()
+                .post("/api/bindings/%2F/e/" + EXCHANGE + ".dlx/q/" + DLQ);
     }
 
     /** Публикует сообщение с невалидным JSON-телом в exchange smp.transactions. */

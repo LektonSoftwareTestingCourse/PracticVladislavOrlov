@@ -45,10 +45,10 @@ public class LimitExceededE2eTest extends BaseE2eTest {
                 "Ожидали responseCode 61 (Exceeds Amount Limit). " + responseDiagnostics(response));
 
         // Звено 2 (данные): баланс и счётчики лимитов не изменились, резерва нет.
-        assertEquals(readBalance(pan), balanceBefore, "Баланс не должен измениться");
-        assertEquals(readDailyLimitUsage(pan), BigDecimal.ZERO,
+        assertDecimalEquals(balanceBefore, readBalance(pan), "Баланс не должен измениться");
+        assertDecimalEquals(BigDecimal.ZERO, readDailyLimitUsage(pan),
                 "daily_amount не должен измениться при отказе по лимиту");
-        assertEquals(readMonthlyLimitUsage(pan), BigDecimal.ZERO,
+        assertDecimalEquals(BigDecimal.ZERO, readMonthlyLimitUsage(pan),
                 "monthly_amount не должен измениться при отказе по лимиту");
         assertEquals(countReservations(pan), 0, "Резерв не должен создаваться");
 

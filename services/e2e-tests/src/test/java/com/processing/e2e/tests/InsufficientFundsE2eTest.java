@@ -42,8 +42,8 @@ public class InsufficientFundsE2eTest extends BaseE2eTest {
                 "Ожидали responseCode 51 (Insufficient Funds). " + responseDiagnostics(response));
 
         // Звено 2 (данные): ничего не изменилось, резерва нет.
-        assertEquals(readBalance(pan), balanceBefore, "Баланс не должен измениться");
-        assertEquals(readDailyLimitUsage(pan), BigDecimal.ZERO, "Лимит не должен измениться");
+        assertDecimalEquals(balanceBefore, readBalance(pan), "Баланс не должен измениться");
+        assertDecimalEquals(BigDecimal.ZERO, readDailyLimitUsage(pan), "Лимит не должен измениться");
         assertEquals(countReservations(pan), 0, "Резерв не должен создаваться");
 
         // Звено 3 (асинхронный след): отклонённая транзакция попадает в Logger.
