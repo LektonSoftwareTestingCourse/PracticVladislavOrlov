@@ -71,6 +71,11 @@ jobs:
     needs: [ base-lint, build-common ]
 
     strategy:
+      # Ограничиваем параллельность matrix: на первом прогоне ветки у каждого
+      # runner свежий ~/.m2, и одновременные закачки с Maven Central вызывали
+      # HTTP 429 (Too Many Requests) — см. практику 7. max-parallel снижает
+      # пиковую нагрузку на Central.
+      max-parallel: 2
       matrix:
         service: [ gateway, switch, authorization, card-management, terminal-simulator, merchant-acquirer, transaction-logger ]
 
@@ -85,11 +90,10 @@ jobs:
         distribution: 'temurin'
         cache: 'maven'
 
-    - name: Run java linter
-      run: mvn -f services/pom.xml -P${{ matrix.service }} checkstyle:check -Dcheckstyle.includeTestSourceDirectory=true
-
-    - name: Build services and run unit tests
-      run: mvn -f services/pom.xml -P${{ matrix.service }} verify -Dcheckstyle.skip=true
+    # Объединяем линтер и сборку в один mvn-вызов, чтобы не резолвить
+    # плагины дважды (checkstyle + verify) — меньше запросов к Central.
+    - name: Lint, build and run unit tests
+      run: mvn -f services/pom.xml -P${{ matrix.service }} verify
 
     - name: Upload JaCoCo report
       if: always()
