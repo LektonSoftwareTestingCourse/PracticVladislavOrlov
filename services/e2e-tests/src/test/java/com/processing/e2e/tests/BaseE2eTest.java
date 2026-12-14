@@ -145,6 +145,18 @@ public abstract class BaseE2eTest {
         return "TERM" + (1_000 + (SEQ.getAndIncrement() % 8_999));
     }
 
+    /**
+     * Собирает диагностическое сообщение по ответу авторизации: статус,
+     * responseCode, declineReason и полное тело. Помогает при разборе падений
+     * и для доказательств в баг-репортах.
+     */
+    protected static String responseDiagnostics(Response response) {
+        return "status=" + response.jsonPath().getString("status")
+                + " responseCode=" + response.jsonPath().getString("responseCode")
+                + " declineReason=" + response.jsonPath().getString("declineReason")
+                + " body=" + response.getBody().asString();
+    }
+
     // ---------------- Звено «данные»: чтение из общей БД ----------------
 
     /** Возвращает available_balance карты из таблицы cards (Card Management). */

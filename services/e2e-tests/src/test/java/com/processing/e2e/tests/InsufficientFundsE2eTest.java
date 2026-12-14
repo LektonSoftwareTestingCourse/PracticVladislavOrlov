@@ -36,9 +36,10 @@ public class InsufficientFundsE2eTest extends BaseE2eTest {
         Response response = authorize(pan, AMOUNT);
 
         assertEquals(response.getStatusCode(), 200, "Gateway должен вернуть 200");
-        assertEquals(response.jsonPath().getString("status"), "DECLINED", "Ожидали DECLINED");
+        assertEquals(response.jsonPath().getString("status"), "DECLINED",
+                "Ожидали DECLINED. " + responseDiagnostics(response));
         assertEquals(response.jsonPath().getString("responseCode"), "51",
-                "Ожидали responseCode 51 (Insufficient Funds)");
+                "Ожидали responseCode 51 (Insufficient Funds). " + responseDiagnostics(response));
 
         // Звено 2 (данные): ничего не изменилось, резерва нет.
         assertEquals(readBalance(pan), balanceBefore, "Баланс не должен измениться");

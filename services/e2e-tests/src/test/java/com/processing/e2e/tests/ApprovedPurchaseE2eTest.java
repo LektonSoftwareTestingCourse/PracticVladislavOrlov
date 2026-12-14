@@ -44,8 +44,8 @@ public class ApprovedPurchaseE2eTest extends BaseE2eTest {
         String rrn = response.jsonPath().getString("rrn");
         String authCode = response.jsonPath().getString("authCode");
 
-        assertEquals(status, "APPROVED", "Ожидали APPROVED");
-        assertEquals(responseCode, "00", "Ожидали responseCode 00");
+        assertEquals(status, "APPROVED", "Ожидали APPROVED. " + responseDiagnostics(response));
+        assertEquals(responseCode, "00", "Ожидали responseCode 00. " + responseDiagnostics(response));
         assertNotNull(rrn, "rrn не должен быть null");
         assertTrue(!rrn.isEmpty(), "rrn не должен быть пустым");
         assertNotNull(authCode, "authCode генерируется при APPROVED");
