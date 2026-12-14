@@ -22,6 +22,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  *
  * <p>Каждый сценарий проверяет три звена: ответ (status/responseCode/rrn/authCode),
  * данные (деньги и записи в БД), асинхронный след (транзакция в Transaction Logger).</p>
+ *
+ * <p>Данные каждого сценария изолированы: карта создаётся внутри теста через
+ * {@code POST /api/cards} с уникальными PAN/STAN/terminalId, поэтому набор
+ * выдерживает повторный и произвольный порядок прогона.</p>
  */
 public abstract class BaseE2eTest {
 
