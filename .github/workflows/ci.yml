@@ -87,6 +87,47 @@ jobs:
         path: services/${{ matrix.service }}/target/site/jacoco/
         if-no-files-found: ignore
 
+    # ----- Часть А (практика 8): Allure-отчёт с историей прогонов -----
+    # История нужна для графика Trend: перед генерацией отчёта кладём history/
+    # предыдущего прогона в allure-results, после генерации сохраняем новую.
+    # continue-on-error на скачивании — первого прогона истории ещё нет.
+    - name: Download previous Allure history
+      if: always()
+      uses: actions/download-artifact@v4
+      with:
+        name: allure-history-${{ matrix.service }}
+        path: allure-history
+      continue-on-error: true
+
+    - name: Restore Allure history into results
+      if: always()
+      run: |
+        for d in $(find . -type d -name allure-results); do
+          mkdir -p "$d/history"
+          cp -r allure-history/. "$d/history/" 2>/dev/null || true
+        done
+
+    - name: Generate Allure report
+      if: always()
+      run: mvn -f services/pom.xml -P${{ matrix.service }} allure:report
+
+    - name: Upload Allure report
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: allure-report-${{ matrix.service }}
+        path: services/${{ matrix.service }}/target/site/allure-maven-plugin
+        retention-days: 30
+
+    - name: Upload Allure history
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: allure-history-${{ matrix.service }}
+        path: services/${{ matrix.service }}/target/site/allure-maven-plugin/history
+        retention-days: 30
+        if-no-files-found: ignore
+
   frontend-dashboard:
     runs-on: ubuntu-latest
     needs: base-lint

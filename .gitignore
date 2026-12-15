@@ -9,6 +9,7 @@ target/
 __pycache__/
 *.pyc
 vendor/
+.m2home
 
 # Логи
 *.log
@@ -33,3 +34,7 @@ mvnw.cmd
 
 # Виртуальное окружение
 .venv
+.nessy/
+
+# Allure CLI, кэшруемая maven-плагином allure-maven при локальных прогонах
+.allure/

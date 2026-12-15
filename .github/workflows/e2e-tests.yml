@@ -82,6 +82,47 @@ jobs:
           path: services/e2e-tests/target/surefire-reports
           if-no-files-found: ignore
 
+      # ----- Часть А (практика 8): Allure-отчёт с историей прогонов -----
+      # История даёт график Trend: скачиваем history/ прошлого прогона, кладём
+      # в allure-results до генерации, после генерации сохраняем новую историю.
+      # continue-on-error — первого прогона истории ещё нет.
+      - name: Download previous Allure history
+        if: always()
+        uses: actions/download-artifact@v4
+        with:
+          name: allure-history-e2e
+          path: allure-history
+        continue-on-error: true
+
+      - name: Restore Allure history into results
+        if: always()
+        run: |
+          for d in $(find . -type d -name allure-results); do
+            mkdir -p "$d/history"
+            cp -r allure-history/. "$d/history/" 2>/dev/null || true
+          done
+
+      - name: Generate Allure report
+        if: always()
+        run: mvn -B -f services/pom.xml -P e2e-tests allure:report
+
+      - name: Upload Allure report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: allure-report-e2e
+          path: services/e2e-tests/target/site/allure-maven-plugin
+          retention-days: 30
+
+      - name: Upload Allure history
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: allure-history-e2e
+          path: services/e2e-tests/target/site/allure-maven-plugin/history
+          retention-days: 30
+          if-no-files-found: ignore
+
   # ---------------- Часть В: сборка с дефектами (ожидаются падения) ----------------
   broken-build:
     runs-on: ubuntu-latest
