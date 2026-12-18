@@ -1,0 +1,114 @@
+@startuml A2_C4_Container
+!theme plain
+
+title C4 Level 2 — Container: сервисы СМП, PostgreSQL и RabbitMQ\n(разметка sync HTTP/JDBC vs async AMQP)
+
+skinparam nodesep 45
+skinparam ranksep 55
+
+package "Эмуляторы (внешние системы)" as EMUL {
+    rectangle "terminal-simulator\n:8085" as TERM <<HTTP>>
+    rectangle "merchant-acquirer\n:8084" as MERCH <<HTTP>>
+    rectangle "Web Dashboard\nReact SPA :3000" as WEB
+}
+
+package "СМП" as SMP {
+    rectangle "gateway\n:8080" as GW <<sync HTTP>>
+    rectangle "switch\n:8082" as SW <<sync HTTP + AMQP producer>>
+    rectangle "authorization\n:8083" as AUTH <<sync HTTP + JDBC>>
+    rectangle "card-management\n:8081" as CMS <<sync HTTP + JDBC + AMQP producer>>
+    rectangle "bin-lookup\n:8096" as BIN <<sync HTTP>>
+    rectangle "transaction-logger\n:8088" as LOG <<JDBC + AMQP consumer + WS>>
+    rectangle "notification-service\n:8097" as NS <<JDBC + AMQP consumer>>
+}
+
+package "Инфраструктура" as INFRA {
+    database "PostgreSQL\nsmp_db :5432\n(общая БД, Flyway per-service)" as DB
+    queue "RabbitMQ\nAMQP :5672\nManagement :15672" as RMQ
+}
+
+' === Синхронные HTTP-связи (sync) ===
+TERM --> GW : sync HTTP JSON\nPOST /api/transactions
+TERM --> CMS : sync HTTP JSON\nGET /api/cards\n(CARD_MGMT_URL напрямую)
+MERCH --> GW : sync HTTP JSON\nGET /api/cards, POST /api/transactions
+WEB --> GW : sync HTTP/REST JSON\n/api/dashboard/**, /api/transactions/**,\n/api/cards/**, /api/simulator/**
+
+GW --> SW : sync HTTP\nPOST /api/internal/route\n(RewritePath /api/transactions)
+GW --> LOG : sync HTTP\n/api/transactions/**, /api/dashboard/**
+GW --> CMS : sync HTTP\n/api/cards/** (+ ResponseCaching)
+GW --> TERM : sync HTTP\n/api/simulator/terminal/**
+GW --> MERCH : sync HTTP\n/api/simulator/merchant/**
+GW ..> SW : health GET /health
+GW ..> AUTH : health GET /health
+GW ..> CMS : health GET /health
+GW ..> LOG : health GET /health
+
+SW --> AUTH : sync HTTP\nPOST /api/internal/authorize\nPOST /api/internal/rollback\n(retry 3, backoff 1s/2s/4s, circuit breaker)
+SW --> MERCH : sync HTTP\nPOST /api/simulator/merchant/fee\n(комиссия эквайринга, ошибка → null)
+AUTH --> CMS : sync HTTP\nGET /api/cards/{pan}\nPOST /api/cards/{pan}/reserve\nPOST /api/cards/{pan}/rollback
+AUTH --> BIN : sync HTTP\nGET /api/bin/{bin}\n(3s connect / 5s read)
+
+' === WebSocket ===
+WEB ..> LOG : WebSocket /ws/transactions\n(async push новых транзакций)
+
+' === JDBC (sync) ===
+AUTH --> DB : JDBC\nlimit_usage, rrn_seq
+CMS --> DB : JDBC\ncards, bin_issuers, reservations,\nreservation_rollbacks, outbox_event
+LOG --> DB : JDBC\ntransactions
+NS --> DB : JDBC\ncard_notifications
+MERCH --> DB : JDBC\nmerchants, terminals, acquirer_fee
+
+' === Асинхронные AMQP-связи (async) ===
+SW --> RMQ : async AMQP publish\nexchange smp.transactions (topic)\nrouting key transaction.log\npublisher-confirm-type=correlated
+RMQ --> LOG : async AMQP consume\nqueue transaction-log\n@RabbitListener
+CMS --> RMQ : async AMQP publish (outbox, @Scheduled 1s)\nexchange smp.card-events (topic)\nrouting key card.<EventSimpleName>
+RMQ --> NS : async AMQP consume\nqueue card-notifications\n@RabbitListener
+
+note right of SW
+  При ошибке публикации и статусе APPROVED:
+  RouteService вызывает Authorization rollback
+  и возвращает DECLINED responseCode 96.
+end note
+
+note bottom of CMS
+  CardEventNotifierImpl сохраняет CardOutboxEvent
+  в outbox_event (PENDING) в той же транзакции;
+  OutboxProcessor раз в 1s публикует PENDING
+  и переводит в PROCESSED / FAILED (retry < 3).
+end note
+
+note bottom of LOG
+  POST /api/internal/log сохранён как
+  legacy/внутренний REST, но Switch логирует
+  только через RabbitMQ (LoggerClient).
+end note
+
+' --- Верификация по коду ---
+' - services/gateway/src/main/resources/application.yml:65-146 — таблица маршрутов Gateway
+' - services/gateway/src/main/java/com/processing/gateway/validation/TransactionValidationFilter.java:47-84
+' - services/gateway/src/main/java/com/processing/gateway/ratelimit/TransactionRateLimitFilter.java:42-66
+' - services/gateway/src/main/java/com/processing/gateway/circuitbreaker/CircuitBreakerFilter.java:53-76
+' - services/gateway/src/main/java/com/processing/gateway/health/HealthService.java:38-59
+' - services/switch/src/main/java/com/processing/service/RouteService.java:55-99
+' - services/switch/src/main/java/com/processing/service/AuthorizationClient.java:55-67,99-118
+' - services/switch/src/main/java/com/processing/service/LoggerClient.java:38-51
+' - services/switch/src/main/java/com/processing/config/RabbitMQConfig.java:22-88
+' - services/switch/src/main/resources/application.yml:1-40 (publisher-confirm-type, retry, bin-routing)
+' - services/authorization/src/main/java/com/processing/authorization/services/AuthServiceImpl.java:43-176,223-246
+' - services/authorization/src/main/java/com/processing/authorization/client/CardManagementClientImpl.java:32-133
+' - services/authorization/src/main/java/com/processing/authorization/client/BinLookupClient.java:51-69
+' - services/authorization/src/main/java/com/processing/authorization/repositories/LimitUsageRepository.java:61-93
+' - services/card-management/src/main/java/com/processing/cardmanagement/services/CardServiceImpl.java:39-270
+' - services/card-management/src/main/java/com/processing/cardmanagement/config/RabbitMQConfig.java:27-126
+' - services/card-management/src/main/java/com/processing/cardmanagement/services/OutboxProcessor.java:21-26
+' - services/card-management/src/main/java/com/processing/cardmanagement/services/OutboxEventProcessorImpl.java:32-54
+' - services/card-management/src/main/resources/application.properties:66-75
+' - services/transaction-logger/src/main/java/com/processing/transactionlogger/config/RabbitMQConfig.java:20-56
+' - services/transaction-logger/src/main/java/com/processing/transactionlogger/listener/TransactionLogListener.java:27-31
+' - services/notification-service/src/main/java/com/processing/notification/config/RabbitMQConfig.java:22-84
+' - services/notification-service/src/main/java/com/processing/notification/listener/CardEventListener.java:36-54
+' - services/notification-service/src/main/resources/db/migration/V1__create_notifications_table.sql
+' - services/transaction-logger/src/main/resources/db/migration/V1__create_transactions_table.sql
+' - services/card-management/src/main/resources/db/migration/V5.1..V5.8
+' - docker-compose.yaml:4-366 (postgres, rabbitmq, 10 прикладных сервисов; в задании указано 11 — расхождение зафиксировано в README)
+@enduml

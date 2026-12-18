@@ -1,0 +1,57 @@
+@startuml A1_C4_Context
+!theme plain
+
+title C4 Level 1 — Context: СМП (Симулятор процессингового центра)
+
+left to right direction
+
+actor "Пользователь дашборда\n(оператор / аналитик)" as USER
+
+rectangle "Терминал (POS)\nэмулятор: terminal-simulator :8085" as TERM <<Внешняя система>>
+rectangle "Мерчант / эквайрер\nэмулятор: merchant-acquirer :8084" as MERCH <<Внешняя система>>
+rectangle "Внешний BIN Lookup\nbin-lookup :8096" as BIN <<Внешняя система>>
+
+rectangle "СМП — Симулятор процессингового центра" as SMP <<Система>> {
+    rectangle "Web Dashboard\nReact SPA :3000" as WEB
+    rectangle "API Gateway\nSpring Cloud Gateway :8080\n(единая точка входа REST)" as GW
+    rectangle "Transaction Logger\nWebSocket /ws/transactions :8088" as WS
+}
+
+' === Внешние акторы и протоколы входа ===
+USER --> WEB : HTTPS/HTTP\nбраузер
+WEB --> GW : sync HTTP/REST JSON\n/api/dashboard/**, /api/transactions/**,\n/api/cards/**, /api/simulator/**
+WEB ..> WS : WebSocket (async push)\nws://.../ws/transactions
+
+TERM --> GW : sync HTTP/JSON\nPOST /api/transactions\n(AuthorizationRequest, mti 0100)
+TERM ..> SMP : sync HTTP/JSON\nGET /api/cards (прямой вызов\ncard-management из docker-compose,\nминуя Gateway)
+
+MERCH --> GW : sync HTTP/JSON\nPOST /api/transactions
+MERCH ..> GW : sync HTTP/JSON\nGET /api/cards\n(через Gateway)
+
+SMP --> BIN : sync HTTP/JSON\nGET /api/bin/{bin}\nconnect 3s / read 5s\n(из Authorization)
+
+note bottom of SMP
+  Внешнего банка-эмитента нет: issuerId определяется
+  внутри СМП (switch.bin-routing, bin_issuers, bin-lookup).
+  Эмуляторы терминала и мерчанта — часть тестового стенда,
+  но на границе СМП играют роль внешних систем.
+end note
+
+note bottom of BIN
+  bin-lookup реализован как отдельный контейнер
+  (static BIN table, ?delay / ?fail=true для отказов),
+  но по роли — внешний API обогащения BIN.
+end note
+
+' --- Верификация по коду ---
+' Границы и входы:
+' - services/gateway/src/main/resources/application.yml:65-146 — маршруты Gateway
+' - services/gateway/src/main/java/com/processing/gateway/validation/TransactionValidationFilter.java:35-84
+' - services/terminal-simulator/src/main/java/com/processing/terminalsimulator/client/GatewayClient.java:29-46
+' - services/terminal-simulator/src/main/resources/application.yml:1-6 (gateway.url, card-management-url)
+' - services/merchant-acquirer/src/main/java/com/processing/merchantacquirer/client/GatewayClient.java:56-115
+' - services/authorization/src/main/java/com/processing/authorization/client/BinLookupClient.java:51-69
+' - services/authorization/src/main/resources/application.yaml:14-17 (bin-lookup.url + timeouts)
+' - services/transaction-logger/src/main/java/com/processing/transactionlogger/websocket/WebSocketConfig.java:28-35
+' - docker-compose.yaml:342-366 (dashboard GATEWAY_URL/LOGGER_WS_URL)
+@enduml

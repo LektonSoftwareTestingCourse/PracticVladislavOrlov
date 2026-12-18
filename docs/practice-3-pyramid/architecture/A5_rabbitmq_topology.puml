@@ -1,0 +1,98 @@
+@startuml A5_rabbitmq_topology
+!theme plain
+
+title A5 — RabbitMQ-топология: exchange → queue → consumer, DLX/DLQ, publisher confirms, outbox retry
+
+skinparam nodesep 35
+skinparam ranksep 45
+
+package "Транзакции: Switch → Transaction Logger" as TX_PKG {
+    rectangle "Switch :8082\nLoggerClient.log()\nRabbitTemplate.convertAndSend()" as SW
+    queue "exchange\nsmp.transactions\ntopic, durable" as EX_TX
+    queue "queue\ntransaction-log\ndurable\nx-dead-letter-exchange =\n  smp.transactions.dlx\nx-dead-letter-routing-key =\n  transaction-log\nx-max-delivery = 3" as Q_TX
+    queue "exchange\nsmp.transactions.dlx\ndirect, durable" as DLX_TX
+    queue "queue\ntransaction-log-dlq\ndurable\nx-message-ttl = 60000 ms" as DLQ_TX
+    rectangle "Transaction Logger :8088\nTransactionLogListener\n@RabbitListener(\"transaction-log\")" as LOG
+}
+
+package "Карточные события: Card Management → Notification Service" as CARD_PKG {
+    rectangle "Card Management :8081\nOutboxProcessor @Scheduled(1000ms)\nOutboxEventProcessorImpl" as CMS
+    queue "exchange\nsmp.card-events\ntopic, durable" as EX_CARD
+    queue "queue\ncard-notifications\ndurable\nx-dead-letter-exchange =\n  smp.card-events.dlx\nx-dead-letter-routing-key =\n  card-notifications\nx-max-delivery = 3" as Q_CARD
+    queue "exchange\nsmp.card-events.dlx\ndirect, durable" as DLX_CARD
+    queue "queue\ncard-notifications-dlq\ndurable\nx-message-ttl = 60000 ms" as DLQ_CARD
+    rectangle "Notification Service :8097\nCardEventListener\n@RabbitListener(\"card-notifications\")" as NS
+}
+
+database "PostgreSQL\noutbox_event\n(PENDING / PROCESSED / FAILED)" as OUTBOX_DB
+
+' === Transactions ===
+SW --> EX_TX : [ASYNC AMQP] publish\nrouting key = transaction.log\npublisher-confirm-type=correlated\npublisher-returns=true
+EX_TX --> Q_TX : binding\nkey = transaction.log
+Q_TX --> LOG : [ASYNC AMQP] consume\n@RabbitListener
+Q_TX ..> DLX_TX : dead-letter\nafter reject/expire\n(аргументы x-dead-letter-*)
+DLX_TX --> DLQ_TX : binding\nkey = transaction-log
+LOG ..> Q_TX : ack / nack
+
+' === Card events ===
+CMS -> OUTBOX_DB : pick PENDING\n(retry_count < 3) / save status
+CMS --> EX_CARD : [ASYNC AMQP] publish\nrouting key = \"card.\" + event.getClass().getSimpleName()\nнапример card.CardServiceCreationEvent\ncard.CardServiceReserveEvent
+EX_CARD --> Q_CARD : binding\nkey = card.* (topic pattern)
+Q_CARD --> NS : [ASYNC AMQP] consume\n@RabbitListener; eventType = routingKey после "card."
+Q_CARD ..> DLX_CARD : dead-letter\n(after reject/expire)
+DLX_CARD --> DLQ_CARD : binding\nkey = card-notifications
+NS ..> Q_CARD : ack / nack
+
+note right of SW
+  Publisher confirms:
+  spring.rabbitmq.publisher-confirm-type=correlated,
+  publisher-returns=true (services/switch/.../application.yml:8-11).
+  В LoggerClient нет CorrelationData / ожидания confirm;
+  RouteService считает публикацию неуспешной только при AmqpException
+  (LoggerClient.log() → false) и для APPROVED запускает rollback.
+end note
+
+note right of CMS
+  Outbox retry (код, не документация):
+  app.outbox.interval-ms=1000
+  app.outbox.max-retry-count=3
+  OutboxEventProcessorImpl: catch Exception → withRetry() (retryCount+1);
+  если retryCount >= maxRetryCount → status=FAILED.
+  Экспоненциального backoff в коде нет: повтор на каждом тике @Scheduled.
+  FAILED-события больше не выбираются (findPending берёт только PENDING).
+end note
+
+note bottom of Q_TX
+  В коде очередей задан аргумент x-max-delivery=3
+  (не x-delivery-limit). Отдельной retry-очереди/TTL ретраев
+  и Retry-политики у listener-а в коде нет; поведение доставки
+  в DLQ зависит от requeue/reject и требует проверки на стенде.
+end note
+
+note bottom of DLQ_TX
+  DLQ не имеет consumer-а (диагностика);
+  TTL 60s задан QueueBuilder.ttl(60_000) в RabbitMQConfig
+  Switch и Transaction Logger.
+end note
+
+note bottom of DLQ_CARD
+  DLQ не имеет consumer-а (диагностика);
+  TTL 60s задан QueueBuilder.ttl(60_000) в RabbitMQConfig
+  Card Management и Notification Service.
+end note
+
+' --- Верификация по коду ---
+' - services/switch/src/main/java/com/processing/config/RabbitMQConfig.java:22-88
+' - services/switch/src/main/java/com/processing/service/LoggerClient.java:38-51
+' - services/switch/src/main/java/com/processing/service/RouteService.java:84-92
+' - services/switch/src/main/resources/application.yml:8-11,23-29
+' - services/transaction-logger/src/main/java/com/processing/transactionlogger/config/RabbitMQConfig.java:20-56
+' - services/transaction-logger/src/main/java/com/processing/transactionlogger/listener/TransactionLogListener.java:27-31
+' - services/card-management/src/main/java/com/processing/cardmanagement/config/RabbitMQConfig.java:27-126
+' - services/card-management/src/main/java/com/processing/cardmanagement/services/OutboxProcessor.java:21-26
+' - services/card-management/src/main/java/com/processing/cardmanagement/services/OutboxEventProcessorImpl.java:32-54
+' - services/card-management/src/main/java/com/processing/cardmanagement/events/CardOutboxEvent.java
+' - services/card-management/src/main/resources/application.properties:66-75
+' - services/notification-service/src/main/java/com/processing/notification/config/RabbitMQConfig.java:22-84
+' - services/notification-service/src/main/java/com/processing/notification/listener/CardEventListener.java:36-54
+@enduml

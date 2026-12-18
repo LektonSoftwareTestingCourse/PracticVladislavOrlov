@@ -1,0 +1,216 @@
+@startuml A4_1_sequence_happy_path
+!theme plain
+
+title A4.1 — Sequence: happy path (APPROVED) — sync HTTP + async «вилка» (AMQP)\nСсылки на код: Gateway application.yml:65-103; RouteService.java:55-99; AuthServiceImpl.java:43-176; CardServiceImpl.java:198-210; OutboxProcessor.java:21-26; TransactionLogListener.java:27-31
+
+autonumber
+
+actor "Терминал / мерчант\n(эмулятор)" as CLIENT
+participant "API Gateway\n:8080" as GW
+participant "Switch\n:8082" as SW
+participant "Authorization\n:8083" as AUTH
+participant "Card Management\n:8081" as CMS
+database "PostgreSQL\nsmp_db" as DB
+participant "Bin Lookup\n:8096" as BIN
+participant "Merchant Acquirer\n:8084" as MA
+participant "RabbitMQ\n:5672" as RMQ
+participant "Transaction Logger\n:8088" as LOG
+participant "Notification Service\n:8097" as NS
+
+== SYNC: приём и маршрутизация ==
+CLIENT -> GW : POST /api/transactions\n[SYNC HTTP/JSON]\nAuthorizationRequest (mti=0100)
+activate GW
+GW -> GW : TransactionRateLimitFilter (token bucket)\nTransactionValidationFilter + TransactionRequestValidator\nCircuitBreakerFilter + DownstreamErrorFilter
+GW -> SW : POST /api/internal/route\n[SYNC HTTP, RewritePath /api/transactions]\n[services/gateway/.../application.yml:65-73]
+deactivate GW
+activate SW
+SW -> SW : RouteService.route()\nAuthorizationRequestNormalizer.normalize()\nRoutingService.getIssuerIdByPan()\n[SYNC in-memory: switch.bin-routing 400000→ISS001]
+SW -> AUTH : POST /api/internal/authorize\n[SYNC HTTP; Retry 3 попытки backoff 1s/2s/4s; CircuitBreaker]\n[AuthorizationClient.java:55-67]
+activate AUTH
+AUTH -> CMS : GET /api/cards/{pan}\n[SYNC HTTP; CardManagementClientImpl:32-62]
+activate CMS
+CMS -> DB : SELECT cards WHERE pan = ? [JDBC]
+DB --> CMS : CardEntity
+CMS --> AUTH : 200 CardModel {status=ACTIVE, expiryDate, limits, availableBalance}
+deactivate CMS
+AUTH -> BIN : GET /api/bin/{bin}\n[SYNC HTTP; connect 3s / read 5s; BinLookupClient:51-69]
+BIN --> AUTH : 200 BinLookupResponse / Timeout / error\n(результат issuerId только логируется; ошибка не меняет решение)
+AUTH -> AUTH : status == ACTIVE\nlastValidDay = expiryDate.atEndOfMonth() >= transmissionDate\namount <= availableBalance
+AUTH -> DB : LimitUsageRepository.upsertLimitUsage()\n[JDBC native SQL: INSERT ... ON CONFLICT (pan, usage_date)\nWHERE daily_amount+amount <= dailyLimit\nAND monthly_amount+amount <= monthlyLimit]
+DB --> AUTH : 1 row (лимиты соблюдены)
+AUTH -> AUTH : generateRRN() (rrn_seq, формат YDDDHHmmss? — фактически %1d%03d%08d)\ngenerateAuthCode() (6 символов A-Z0-9)
+AUTH -> CMS : POST /api/cards/{pan}/reserve {amount, rrn}\n[SYNC HTTP; CardManagementClientImpl:65-98]
+activate CMS
+CMS -> DB : SELECT cards ... FOR UPDATE (pessimistic lock)\nCard.startReservation(amount, rrn) — ACTIVE + balance check\nINSERT reservations (rrn, pan); UPDATE cards available_balance -= amount\nINSERT outbox_event (CardServiceReserveEvent, PENDING) [same tx]
+DB --> CMS : OK
+CMS --> AUTH : 200 CardModel (availableBalance уменьшен)
+deactivate CMS
+AUTH --> SW : 200 APPROVED {responseCode=00, rrn, authCode}
+deactivate AUTH
+SW -> MA : POST /api/simulator/merchant/fee\n[SYNC HTTP; ошибка → acquiringFee=null]\n[MerchantAcquirerClient.java:38-61]
+MA --> SW : acquirerFee / error
+SW -> SW : buildTransaction(TransactionRequest, id=UUID.randomUUID())\nstatus=APPROVED, createdAt=now
+
+== SYNC: ответ клиенту + ASYNC публикация ==
+SW -> RMQ : publish exchange smp.transactions\nrouting key transaction.log\n[ASYNC AMQP; LoggerClient.log():38-51]\n[publisher-confirm-type=correlated; publisher-returns=true]
+RMQ --> SW : ack (брокер принял сообщение)
+SW --> GW : 200 AuthorizationResponse (APPROVED)
+GW --> CLIENT : 200 APPROVED {responseCode=00, rrn, authCode}
+deactivate SW
+
+== ASYNC: две независимые «вилки» (eventual consistency) ==
+par Switch → RabbitMQ → Transaction Logger
+    RMQ -> LOG : deliver queue transaction-log\n[ASYNC AMQP; @RabbitListener TransactionLogListener:27-31]
+    activate LOG
+    LOG -> LOG : TransactionService.store()\nпроверка findById(id) — идемпотентность
+    LOG -> DB : INSERT transactions (JDBC; unique PK id)
+    LOG -> LOG : WebSocket broadcast /ws/transactions
+    LOG --> RMQ : ack
+    deactivate LOG
+else Card Management outbox → RabbitMQ → Notification Service
+    CMS -> DB : OutboxProcessor @Scheduled(fixedDelay=1000ms)\nfindPending(status=PENDING, retryCount<3)
+    CMS -> RMQ : publish exchange smp.card-events (topic)\nrouting key card.CardServiceReserveEvent\n[ASYNC AMQP; OutboxEventProcessorImpl:32-54]
+    CMS -> DB : UPDATE outbox_event SET status=PROCESSED, processed_at=now
+    RMQ -> NS : deliver queue card-notifications (binding card.*)\n[ASYNC AMQP; @RabbitListener CardEventListener:36-54]
+    activate NS
+    NS -> DB : INSERT card_notifications (event_type, routing_key, payload JSONB)
+    deactivate NS
+end
+
+note over SW, RMQ
+  Важно по коду: LoggerClient не передаёт CorrelationData и не ждёт
+  confirm отдельно — RabbitTemplate.convertAndSend() синхронно бросает
+  AmqpException при недоступности брокера. Ветка rollback в RouteService
+  срабатывает только если log() вернул false и response.status == APPROVED.
+  Утверждение docs/architecture.md про «2s timeout» в коде не найдено.
+end note
+
+note over AUTH
+  Ветка APPROVED: ответ содержит mti из запроса (request.mti() = 0100),
+  а не 0110 (AuthorizationResponse.approved/declined).
+  Каждый decline-ответ формирует declined()-фабрику с кодом/причиной.
+end note
+
+@enduml
+
+@startuml A4_2_sequence_declined
+!theme plain
+
+title A4.2 — Sequence: declined (пример BLOCKED) — синхронный отказ, затем асинхронное логирование\nСсылки: AuthServiceImpl.java:72-117; AuthControllerImpl.java:66-88; RouteService.java:84-98
+
+autonumber
+
+actor "Терминал / мерчант" as CLIENT
+participant "API Gateway\n:8080" as GW
+participant "Switch\n:8082" as SW
+participant "Authorization\n:8083" as AUTH
+participant "Card Management\n:8081" as CMS
+database "PostgreSQL" as DB
+participant "Bin Lookup\n:8096" as BIN
+participant "RabbitMQ\n:5672" as RMQ
+participant "Transaction Logger\n:8088" as LOG
+
+CLIENT -> GW : POST /api/transactions [SYNC HTTP/JSON]
+GW -> SW : POST /api/internal/route [SYNC HTTP]
+activate SW
+SW -> SW : RoutingService.getIssuerIdByPan(pan) [BIN → issuerId]
+SW -> AUTH : POST /api/internal/authorize [SYNC HTTP]
+activate AUTH
+AUTH -> CMS : GET /api/cards/{pan} [SYNC HTTP]
+CMS -> DB : SELECT cards WHERE pan = ? [JDBC]
+DB --> CMS : CardEntity (status=BLOCKED)
+CMS --> AUTH : 200 CardModel {status=BLOCKED}
+AUTH -> BIN : GET /api/bin/{bin} [SYNC HTTP]\n(вызывается до проверок, результат только лог)
+BIN --> AUTH : 200 / error (не влияет на решение)
+AUTH -> AUTH : currCardStatus != ACTIVE\nswitch(BLOCKED) → DeclineOutcome.CARD_BLOCKED\n{reason=CARD_BLOCKED, code=05}\n[NO reserve, NO limit_usage update, баланс не меняется]
+AUTH --> SW : HTTP 403 + AuthorizationResponse\n{DECLINED, responseCode=05, declineReason=CARD_BLOCKED}
+deactivate AUTH
+SW -> SW : AuthorizationClient.callAuthorize(): status=DECLINED принимается\nRouteService.buildTransaction(status=DECLINED)
+SW -> RMQ : publish smp.transactions / transaction.log\n[ASYNC AMQP; DECLINED тоже логируется]
+RMQ -> LOG : consume transaction-log [ASYNC AMQP]
+LOG -> DB : INSERT transactions (status=DECLINED, decline_reason=CARD_BLOCKED)
+SW --> GW : 200 AuthorizationResponse (DECLINED)
+GW --> CLIENT : 200 DECLINED {responseCode=05, declineReason=CARD_BLOCKED}
+deactivate SW
+
+note over AUTH, SW
+  Прочие ветки declined (AuthServiceImpl):
+  • карта не найдена / CMS 404 → 14 CARD_NOT_FOUND (HTTP 404)
+  • статус INACTIVE → CARD_INACTIVE (HTTP 403), EXPIRED → CARD_EXPIRED / 54 (HTTP 403)
+  • срок действия в прошлом → CARD_EXPIRED / 54 (HTTP 403)
+  • amount > availableBalance → INSUFFICIENT_FUNDS / 51 (HTTP 422)
+  • upsertLimitUsage вернул 0 → EXCEEDS_AMOUNT_LIMIT / 61 (HTTP 400: default в AuthControllerImpl)
+  • CMS недоступна → SERVICE_UNAVAILABLE / 96 (HTTP 503)
+  Switch принимает DECLINED body независимо от HTTP-статуса Authorization
+  (onStatus(...) { } no-op) и возвращает клиенту HTTP 200 с телом DECLINED.
+  Если публикация в RabbitMQ не удалась для DECLINED — rollback НЕ выполняется.
+end note
+
+note over SW
+  Неизвестный BIN: RoutingService бросает UnknownBinException →
+  AuthorizationResponse.unknownBin(stan) {DECLINED, code=14, reason=CARD_NOT_FOUND}
+  без вызова Authorization; транзакция также публикуется в Logger.
+end note
+
+@enduml
+
+@startuml A4_3_sequence_reversal
+!theme plain
+
+title A4.3 — Sequence: reversal / rollback (mti 0400 в ТЗ) при сбое публикации в Logger\nСсылки: RouteService.java:87-92; AuthorizationClient.java:99-118; AuthServiceImpl.java:223-246; CardServiceImpl.java:213-227; Card.java:168-188; Reservation.java:60-101
+
+autonumber
+
+participant "Gateway\n:8080" as GW
+participant "Switch\n:8082" as SW
+participant "Authorization\n:8083" as AUTH
+participant "Card Management\n:8081" as CMS
+database "PostgreSQL" as DB
+participant "RabbitMQ\n:5672" as RMQ
+
+GW -> SW : POST /api/internal/route [SYNC HTTP]
+activate SW
+SW -> AUTH : POST /api/internal/authorize [SYNC HTTP]
+AUTH --> SW : 200 APPROVED {rrn, authCode, responseCode=00}\n(средства зарезервированы: CMS available_balance уменьшен,\nreservation RESERVED, event CardServiceReserveEvent в outbox)
+SW -> RMQ : publish smp.transactions / transaction.log [ASYNC AMQP]
+RMQ --> SW : publish failure (AmqpException) → LoggerClient.log() = false
+SW -> SW : RouteService: !logged && status==APPROVED\n→ initiate rollback reservation
+SW -> AUTH : POST /api/internal/rollback\nRollbackRequest {rrn, pan, amount}\n[SYNC HTTP; AuthorizationClient.rollback():99-118]
+activate AUTH
+AUTH -> CMS : POST /api/cards/{pan}/rollback\nRollbackRequest {rrn, pan, amount}\n[SYNC HTTP; CardManagementClientImpl:101-133]
+activate CMS
+CMS -> DB : SELECT cards ... FOR UPDATE [JDBC]\nSELECT reservations ... FOR UPDATE WHERE rrn=? AND pan=?
+CMS -> DB : Reservation.startRollback(amount)\n— если status==ROLLED_BACK → RollbackAlreadySatisfiedException (409)\nINSERT reservation_rollbacks\nUPDATE reservations SET status=ROLLED_BACK\nCard.withRollback: available_balance += amount\nUPDATE cards\nINSERT outbox_event (CardServiceRollbackEvent, PENDING)
+DB --> CMS : OK
+CMS --> AUTH : 200 CardModel (balance восстановлен)
+deactivate CMS
+AUTH --> SW : 200 RollbackResponse {status=APPROVED, responseCode=00}
+deactivate AUTH
+SW -> SW : build AuthorizationResponse.systemError(stan)\n{DECLINED, responseCode=96, declineReason="System error"}
+SW --> GW : 200 DECLINED {responseCode=96}
+GW --> CLIENT : 200 DECLINED responseCode=96
+
+note over SW, AUTH
+  Терминология: в коде «reversal» реализован как RollbackRequest
+  (rrn, pan, amount) — без поля mti. Метод AuthorizationRequest.forReversal(rrn)
+  с mti="0400" в common DTO существует, но в Switch/Authorization не вызывается.
+  Отдельный HTTP-путь reversal: POST :8083/api/internal/rollback (см. AUTH-B1).
+end note
+
+note over AUTH, CMS
+  По коду rollback НЕ уменьшает limit_usage (daily_amount/monthly_amount):
+  AuthServiceImpl.rollback() вызывает только cardManagementClient.rollback().
+  Требование AUTH-B1-01 ожидает уменьшение счётчиков — это расхождение
+  «требование vs код», зафиксировано для баг-репорта/уточнения.
+  Запись в transactions не создаётся, т.к. публикация в Logger не удалась;
+  TransactionStatus в коде не имеет значения ROLLED_BACK (только APPROVED/DECLINED).
+end note
+
+note over CMS, DB
+  Outbox-событие CardServiceRollbackEvent будет опубликовано
+  OutboxProcessor-ом (раз в 1s) в smp.card-events / card.cardServiceRollbackEvent
+  → Notification Service, если RabbitMQ доступен; при недоступности
+  retry_count достигнет 3 и событие станет FAILED.
+end note
+
+@enduml

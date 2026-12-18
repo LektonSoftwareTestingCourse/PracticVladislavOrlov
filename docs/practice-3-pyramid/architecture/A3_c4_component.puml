@@ -1,0 +1,139 @@
+@startuml A3_c4_component
+!theme plain
+
+title C4 Level 3 — Component: Authorization (:8083) и Card Management (:8081)
+
+skinparam componentStyle rectangle
+skinparam nodesep 35
+skinparam ranksep 45
+
+package "authorization :8083" as AUTH_PKG {
+    [AuthControllerImpl\nPOST /api/internal/authorize\nPOST /api/internal/rollback] as AUTH_CTRL
+    [HealthControllerImpl\nGET /health] as AUTH_HEALTH_CTRL
+    [AuthServiceImpl\nauthorize() / rollback()\ncheckAndUpdateLimits()\ngenerateRRN() / generateAuthCode()] as AUTH_SVC
+    [HealthServiceImpl] as AUTH_HEALTH_SVC
+    [CleanupServiceImpl\n@Scheduled cron 0 0 0 2 * ?] as AUTH_CLEANUP
+    [CardManagementClientImpl\nRestClient] as AUTH_CMS_CLIENT
+    [BinLookupClient\nRestClient: 3s connect / 5s read] as AUTH_BIN_CLIENT
+    [LimitUsageRepository\nupsertLimitUsage() native SQL\nfetchRrnBlock() / nextval('rrn_seq')] as AUTH_REPO
+    [AuthorizationEventNotifierImpl\n→ AuthorizationLogEventListenerImpl\n(лог приложения, не AMQP)] as AUTH_EVENTS
+    database "PostgreSQL\nauthorization_schema_history\nlimit_usage\nsequence rrn_seq" as AUTH_DB
+}
+
+package "card-management :8081" as CMS_PKG {
+    [CardController\n/api/cards CRUD, reserve,\nrollback, bulk-update] as CMS_CTRL
+    [CardGeneratorController\nPOST /api/cards/generate] as CMS_GEN_CTRL
+    [BinIssuerController\n/api/bins] as CMS_BIN_CTRL
+    [CardManagementHealthController\nGET /health] as CMS_HEALTH_CTRL
+    [CardServiceImpl\ncreateCard / createCards\ngetCards / patchCard / deleteCard\nreserve / rollback / bulkUpdateStatus\nfindByPanForUpdate → pessimistic lock] as CMS_SVC
+    [CardGeneratorService\nстатусы 95/3/2%, BIN-распределение\nдиапазоны лимитов/баланса] as CMS_GEN_SVC
+    [BinIssuerServiceImpl] as CMS_BIN_SVC
+    [LuhnValidator\nPanGenerator] as CMS_LUHN
+    [OutboxProcessor\n@Scheduled 1s] as CMS_OUTBOX_PROC
+    [OutboxEventProcessorImpl\npublish card.* → PROCESSED / FAILED] as CMS_OUTBOX_EVENT
+    [CardEventNotifierImpl\nCardOutboxEvent → outbox_event] as CMS_NOTIFIER
+    [CardServiceLogEventListener\n(локальный лог)] as CMS_LOG_LISTENER
+    [CardRepositoryPersistenceAdapter\nCardJpaRepository\nPESSIMISTIC_WRITE] as CMS_CARD_REPO
+    [ReservationRepositoryPersistenceAdapter\nReservationJpaRepository] as CMS_RES_REPO
+    [ReservationRollbackRepositoryPersistenceAdapter\nReservationRollbackJpaRepository] as CMS_RB_REPO
+    [OutboxJpaAdapter → OutboxEventJpaRepository] as CMS_OUTBOX_REPO
+    [BinIssuerJpaAdapter → BinIssuerJpaRepository] as CMS_BIN_REPO
+    [CardPersistenceMapper / CardRestMapper\nCardStatusMapper / CardExpiryDateMapper\nCardOutboxEventDataPersistenceMapper] as CMS_MAPPERS
+    database "PostgreSQL\ncards, bin_issuers,\nreservations, reservation_rollbacks,\noutbox_event\n(card-management Flyway V5.1..V5.8)" as CMS_DB
+}
+
+' --- Authorization internal ---
+AUTH_CTRL --> AUTH_SVC : sync вызов\n(@Valid RequestBody)
+AUTH_HEALTH_CTRL --> AUTH_HEALTH_SVC
+AUTH_CLEANUP --> AUTH_REPO : deleteByUsageDateBetween\n(JDBC)
+AUTH_SVC --> AUTH_CMS_CLIENT : getCard / reserve / rollback
+AUTH_SVC --> AUTH_BIN_CLIENT : getIssuerId (результат только логируется)
+AUTH_SVC --> AUTH_REPO : checkAndUpdateLimits\n+ generateRRN (rrn_seq)
+AUTH_SVC --> AUTH_EVENTS : notify(AuthorizationEvent)
+AUTH_REPO --> AUTH_DB : JDBC\nUPSERT limit_usage\nSELECT nextval/setval
+AUTH_HEALTH_SVC --> AUTH_DB : ?
+
+' --- Authorization → external components ---
+AUTH_CMS_CLIENT --> CMS_CTRL : sync HTTP\nGET /api/cards/{pan}\nPOST /api/cards/{pan}/reserve\nPOST /api/cards/{pan}/rollback
+AUTH_BIN_CLIENT --> [bin-lookup\nGET /api/bin/{bin}] : sync HTTP\n3s/5s, ошибка → Optional.empty
+
+' --- Card Management internal ---
+CMS_CTRL --> CMS_SVC : sync вызов
+CMS_GEN_CTRL --> CMS_GEN_SVC : generate(count, bins)
+CMS_BIN_CTRL --> CMS_BIN_SVC
+CMS_HEALTH_CTRL --> CMS_SVC : countAllCardsAndUpdate()
+CMS_GEN_SVC --> CMS_SVC : createCards(List<CardDraft>)
+CMS_SVC --> CMS_CARD_REPO : findByPan / update / create\nfindByPanForUpdate
+CMS_SVC --> CMS_RES_REPO : isUnique / save\nfindByRrnAndPanForUpdate
+CMS_SVC --> CMS_RB_REPO : save(reservation.startRollback)
+CMS_SVC --> CMS_LUHN : generatePan(bin)
+CMS_SVC --> CMS_BIN_SVC : getIssuerId(bin)
+CMS_SVC --> CMS_NOTIFIER : notifyListeners(CardOutboxEvent)
+CMS_NOTIFIER --> CMS_OUTBOX_EVENT : save(CardOutboxEventData)\n(в transactionRunner → outbox_event PENDING)
+CMS_NOTIFIER --> CMS_LOG_LISTENER : non-outbox события\n(CardsAmountUpdatedEvent)
+CMS_OUTBOX_PROC --> CMS_OUTBOX_REPO : findPending(maxRetry)
+CMS_OUTBOX_PROC --> CMS_OUTBOX_EVENT : processSingleEvent()
+CMS_OUTBOX_EVENT --> CMS_OUTBOX_REPO : save(PROCESSED / FAILED)\nsave(withRetry)
+CMS_CARD_REPO --> CMS_DB : JDBC\ncards
+CMS_RES_REPO --> CMS_DB : JDBC\nreservations (unique rrn,pan)
+CMS_RB_REPO --> CMS_DB : JDBC\nreservation_rollbacks (unique reservation_id)
+CMS_OUTBOX_REPO --> CMS_DB : JDBC\noutbox_event
+CMS_BIN_REPO --> CMS_DB : JDBC\nbin_issuers
+CMS_CTRL --> CMS_MAPPERS
+CMS_GEN_CTRL --> CMS_MAPPERS
+
+' --- Card Management outbox → RabbitMQ ---
+CMS_OUTBOX_EVENT --> [RabbitMQ\nsmp.card-events (topic)\nrouting key card.<EventSimpleName>\nqueue card-notifications] : async AMQP\nRabbitTemplate.convertAndSend\n(Jackson2JsonMessageConverter)
+
+note right of CMS_CTRL
+  CardServiceImpl:
+  - reserve(): findByPanForUpdate → Card.startReservation
+    (ACTIVE + balance) → Reservation.save → Card.withReservation
+    → CardServiceReserveEvent → outbox
+  - rollback(): findByPanForUpdate → Reservation.findByRrnAndPanForUpdate
+    → startRollback (RESERVED→ROLLED_BACK) → Card.withRollback (+amount)
+    → CardServiceRollbackEvent → outbox
+  - patchCard/deleteCard/bulkUpdateStatus: Card.withData / Card.deleted
+end note
+
+note bottom of AUTH_SVC
+  AuthServiceImpl.authorize():
+  1) CMS GET card → CardNotFoundException(14) / ServiceUnavailable(96)
+  2) BinLookupClient.getIssuerId() — синхронно, результат только в лог
+  3) status/expiry/balance/limit checks → decline codes
+  4) LimitUsageRepository.upsertLimitUsage() — атомарный SQL
+  5) generateRRN() → CMS reserve → generateAuthCode()
+  rollback(): только CMS rollback; limit_usage не изменяется.
+end note
+
+' --- Верификация по коду ---
+' Authorization:
+' - services/authorization/src/main/java/com/processing/authorization/controller/AuthControllerImpl.java:66-138
+' - services/authorization/src/main/java/com/processing/authorization/services/AuthServiceImpl.java:34-246
+' - services/authorization/src/main/java/com/processing/authorization/client/CardManagementClientImpl.java:24-134
+' - services/authorization/src/main/java/com/processing/authorization/client/BinLookupClient.java:21-78
+' - services/authorization/src/main/java/com/processing/authorization/repositories/LimitUsageRepository.java:23-119
+' - services/authorization/src/main/java/com/processing/authorization/events/AuthorizationEventNotifierImpl.java
+' - services/authorization/src/main/java/com/processing/authorization/listeners/AuthorizationLogEventListenerImpl.java
+' - services/authorization/src/main/java/com/processing/authorization/services/CleanupServiceImpl.java:18-44
+' - services/authorization/src/main/java/com/processing/authorization/services/HealthServiceImpl.java
+' - services/authorization/src/main/resources/application.yaml:9-38
+' - services/authorization/src/main/resources/db/migration/V3.1__create_rrn_seq.sql
+'
+' Card Management:
+' - services/card-management/src/main/java/com/processing/cardmanagement/controllers/CardController.java:36-267
+' - services/card-management/src/main/java/com/processing/cardmanagement/controllers/CardGeneratorController.java:30-48
+' - services/card-management/src/main/java/com/processing/cardmanagement/controllers/BinIssuerController.java:29-100
+' - services/card-management/src/main/java/com/processing/cardmanagement/controllers/CardManagementHealthController.java:20-33
+' - services/card-management/src/main/java/com/processing/cardmanagement/services/CardServiceImpl.java:25-271
+' - services/card-management/src/main/java/com/processing/cardmanagement/services/CardGeneratorService.java:41-121
+' - services/card-management/src/main/java/com/processing/cardmanagement/services/OutboxProcessor.java:15-27
+' - services/card-management/src/main/java/com/processing/cardmanagement/services/OutboxEventProcessorImpl.java:11-55
+' - services/card-management/src/main/java/com/processing/cardmanagement/events/CardEventNotifierImpl.java:10-22
+' - services/card-management/src/main/java/com/processing/cardmanagement/events/CardOutboxEvent.java
+' - services/card-management/src/main/java/com/processing/cardmanagement/repositories/*.java
+' - services/card-management/src/main/java/com/processing/cardmanagement/config/RabbitMQConfig.java:23-127
+' - services/card-management/src/main/java/com/processing/cardmanagement/configuration/AppConfig.java
+' - services/card-management/src/main/resources/application.properties:1-75
+' - services/card-management/src/main/resources/db/migration/V5.1..V5.8
+@enduml

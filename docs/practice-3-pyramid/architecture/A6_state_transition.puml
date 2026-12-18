@@ -1,0 +1,198 @@
+@startuml A6_1_card_states
+!theme plain
+
+title A6.1 — State-transition: Card.status (CardStatus) — ACTIVE / INACTIVE / BLOCKED / EXPIRED / DELETED
+
+hide empty description
+
+state "ACTIVE" as ACTIVE
+state "INACTIVE" as INACTIVE
+state "BLOCKED" as BLOCKED
+state "EXPIRED" as EXPIRED
+state "DELETED" as DELETED
+
+[*] --> ACTIVE : POST /api/cards\nCardServiceImpl.createCard → CardDraft(status=ACTIVE)\n(CardStatus.ACTIVE)
+[*] --> ACTIVE : POST /api/cards/generate\nCardGeneratorService: 95% карт
+[*] --> INACTIVE : POST /api/cards/generate\nCardGeneratorService: 3% карт
+[*] --> BLOCKED : POST /api/cards/generate\nCardGeneratorService: 2% карт
+
+ACTIVE --> INACTIVE : PATCH /api/cards/{pan} {status=INACTIVE}\nCardServiceImpl.patchCard → Card.withData\n(переход не валидируется)
+INACTIVE --> ACTIVE : PATCH {status=ACTIVE}\nCard.withData
+BLOCKED --> ACTIVE : PATCH {status=ACTIVE}\nCard.withData
+EXPIRED --> ACTIVE : PATCH {status=ACTIVE}\nCard.withData
+ACTIVE --> BLOCKED : PATCH {status=BLOCKED}\nCard.withData
+INACTIVE --> BLOCKED : PATCH {status=BLOCKED}\nCard.withData
+BLOCKED --> INACTIVE : PATCH {status=INACTIVE}\nCard.withData
+ACTIVE --> EXPIRED : PATCH {status=EXPIRED}\nCard.withData
+INACTIVE --> EXPIRED : PATCH {status=EXPIRED}\nCard.withData
+BLOCKED --> EXPIRED : PATCH {status=EXPIRED}\nCard.withData
+EXPIRED --> BLOCKED : PATCH {status=BLOCKED}\nCard.withData
+EXPIRED --> INACTIVE : PATCH {status=INACTIVE}\nCard.withData
+INACTIVE --> EXPIRED : (см. выше)
+BLOCKED --> ACTIVE : (bulk-update)\nPOST /api/cards/bulk-update
+
+ACTIVE --> DELETED : DELETE /api/cards/{pan}\nCardServiceImpl.deleteCard → Card.deleted()\n(status=DELETED, soft delete)
+INACTIVE --> DELETED : DELETE /api/cards/{pan}\nCard.deleted()
+BLOCKED --> DELETED : DELETE /api/cards/{pan}\nCard.deleted()
+EXPIRED --> DELETED : DELETE /api/cards/{pan}\nCard.deleted()
+DELETED --> DELETED : DELETE повторно\nCard.deleted() → IllegalStateException\n(GlobalExceptionHandler → HTTP 409)
+
+note right of ACTIVE
+  Только ACTIVE допускает резервирование:
+  Card.startReservation() → checkStatusOrThrow()
+  (иначе IllegalStateException → CMS 409).
+  Authorization также проверяет статус:
+  INACTIVE→CARD_INACTIVE(05), BLOCKED→CARD_BLOCKED(05),
+  EXPIRED→CARD_EXPIRED(54).
+end note
+
+note bottom of DELETED
+  @SQLRestriction("status <> 'DELETED'") на CardEntity:
+  удалённые карты не видны в CardJpaRepository (GET → 404),
+  частичный уникальный индекс uk_cards_pan ... WHERE status != 'DELETED'.
+  PATCH-запрос не может установить DELETED: CardModelStatus (API DTO)
+  содержит только ACTIVE/INACTIVE/BLOCKED/EXPIRED;
+  CardStatusMapper.toCardModelStatus(DELETED) → THROW_EXCEPTION.
+end note
+
+note top of EXPIRED
+  Статус EXPIRED не выставляется планировщиком по дате:
+  в коде нет перехода ACTIVE→EXPIRED по expiryDate.
+  Срок проверяется отдельно в AuthServiceImpl по expiryDate
+  (lastValidDay < transmissionDate → CARD_EXPIRED / 54),
+  даже если status=ACTIVE.
+end note
+
+' --- Верификация по коду ---
+' - services/card-management/src/main/java/com/processing/cardmanagement/models/CardStatus.java:3-9
+' - services/card-management/src/main/java/com/processing/cardmanagement/models/Card.java:116-128,168-188,196-217,228-260,289-294
+' - services/card-management/src/main/java/com/processing/cardmanagement/models/CardEntity.java:22 (@SQLRestriction)
+' - services/card-management/src/main/java/com/processing/cardmanagement/services/CardServiceImpl.java:39-70,143-171,230-264
+' - services/card-management/src/main/java/com/processing/cardmanagement/services/CardGeneratorService.java:85-113
+' - services/card-management/src/main/java/com/processing/cardmanagement/controllers/CardController.java:168-204,256-266
+' - services/card-management/src/main/java/com/processing/cardmanagement/mappers/CardStatusMapper.java
+' - services/card-management/src/main/java/com/processing/cardmanagement/configuration/GlobalExceptionHandler.java
+' - services/card-management/src/main/resources/db/migration/V5.8__optimize_indexes_by_ignoring_unused_data.sql:6-11
+' - services/authorization/src/main/java/com/processing/authorization/services/AuthServiceImpl.java:72-112
+@enduml
+
+@startuml A6_2_reservation_and_transaction
+!theme plain
+
+title A6.2 — Жизненный цикл Transaction и Reservation (reversal/rollback)
+
+hide empty description
+
+state "Reservation (card-management)\nReservationStatus" as RS {
+    state "RESERVED" as RESERVED
+    state "ROLLED_BACK" as ROLLED_BACK
+
+    [*] --> RESERVED : POST /api/cards/{pan}/reserve\nCardServiceImpl.reserve()\nCard.startReservation(amount, rrn)\n— Card.checkStatusOrThrow(): только ACTIVE\n— amount <= availableBalance\nINSERT reservations (unique rrn, pan)\nUPDATE cards available_balance -= amount
+    RESERVED --> ROLLED_BACK : POST /api/cards/{pan}/rollback\nReservation.startRollback(amount)\n(если status==ROLLED_BACK → 409)\nINSERT reservation_rollbacks\nReservation.rolledBack()\nCard.withRollback: available_balance += amount
+    ROLLED_BACK --> ROLLED_BACK : повторный rollback\nRollbackAlreadySatisfiedException → HTTP 409
+}
+
+state "Transaction (transaction-logger)\nTransactionStatus" as TS {
+    state "APPROVED" as T_APPROVED
+    state "DECLINED" as T_DECLINED
+
+    [*] --> T_APPROVED : TransactionService.store()\nstatus=APPROVED (из AuthorizationResponse)\nINSERT transactions
+    [*] --> T_DECLINED : TransactionService.store()\nstatus=DECLINED (decline_reason заполнен)
+    T_APPROVED --> [*] : запись неизменяема;\nповтор id + те же поля → 200 existing;\nid + другие поля → 409 conflict
+    T_DECLINED --> [*] : запись неизменяема;\nповтор id + те же поля → 200 existing
+}
+
+state "Reversal / rollback (authorization)\nRollbackResponse" as RB {
+    state "APPROVED (00)" as RB_OK
+    state "DECLINED (05/14/96)" as RB_DEC
+    [*] --> RB_OK : POST /api/internal/rollback\nAuthServiceImpl.rollback()\nCardManagementClient.rollback()
+    [*] --> RB_DEC : ошибки CMS/конфликт/не найдено
+    RB_OK --> [*]
+    RB_DEC --> [*]
+}
+
+note bottom of TS
+  Расхождение с формулировкой задания «APPROVED/DECLINED/ROLLED_BACK»:
+  в коде TransactionStatus (common DTO) и CHECK в transactions
+  содержат только APPROVED и DECLINED. Значения ROLLED_BACK нет.
+  Reversal отражается в ReservationStatus (ROLLED_BACK) и RollbackResponse.
+  При сбое публикации в RabbitMQ транзакция в logger не сохраняется
+  (LoggerClient.log() → false), а RouteService возвращает
+  AuthorizationResponse.systemError() {DECLINED, responseCode=96}.
+  Если rollback вызван напрямую (POST /api/internal/rollback),
+  ранее сохранённая запись transactions не изменяется.
+end note
+
+note right of RS
+  ПОСЛЕ rollback в AuthServiceImpl НЕ уменьшаются
+  limit_usage.daily_amount/monthly_amount: rollback вызывает
+  только cardManagementClient.rollback(). Требование AUTH-B1-01
+  ожидает обратного — зафиксировано как расхождение код/ТЗ.
+end note
+
+' --- Верификация по коду ---
+' - services/common/src/main/java/com/processing/common/dto/transactionlogger/TransactionStatus.java:6-12
+' - services/transaction-logger/src/main/resources/db/migration/V1__create_transactions_table.sql:21 (check status in APPROVED, DECLINED)
+' - services/transaction-logger/src/main/java/com/processing/transactionlogger/service/TransactionService.java:71-110
+' - services/transaction-logger/src/main/java/com/processing/transactionlogger/controller/InternalTransactionController.java:78-85
+' - services/card-management/src/main/java/com/processing/cardmanagement/models/ReservationStatus.java:3-6
+' - services/card-management/src/main/java/com/processing/cardmanagement/models/Reservation.java:60-101
+' - services/card-management/src/main/java/com/processing/cardmanagement/models/Card.java:116-188
+' - services/card-management/src/main/java/com/processing/cardmanagement/services/CardServiceImpl.java:198-227
+' - services/card-management/src/main/resources/db/migration/V5.3__init_reservations_table.sql
+' - services/card-management/src/main/resources/db/migration/V5.4__init_reservations_rollbacks_table.sql
+' - services/card-management/src/main/resources/db/migration/V5.6__drop_rrn_unique_index_add_composite_rrn_pan.sql
+' - services/authorization/src/main/java/com/processing/authorization/services/AuthServiceImpl.java:223-246
+' - services/switch/src/main/java/com/processing/service/RouteService.java:87-92
+' - services/common/src/main/java/com/processing/common/dto/authorization/RollbackResponse.java
+@enduml
+
+@startuml A6_3_outbox_states
+!theme plain
+
+title A6.3 — State-transition: OutboxEventDataStatus (outbox_event) — PENDING / PROCESSED / FAILED
+
+hide empty description
+
+state "PENDING" as PENDING
+state "PROCESSED" as PROCESSED
+state "FAILED" as FAILED
+
+[*] --> PENDING : CardServiceImpl → CardEventNotifierImpl.notifyListeners(CardOutboxEvent)\nOutboxEventProcessorImpl.save(new CardOutboxEventData(event))\nINSERT outbox_event (retry_count=0, status=PENDING)\nв той же транзакции (TransactionRunnerImpl @Transactional(NESTED))
+PENDING --> PENDING : OutboxProcessor @Scheduled(1000ms)\nfindPending(PENDING, retry_count < 3)\npublish Exception → withRetry(error)\nretry_count += 1; last_error = message\n(остаётся PENDING, пока retry_count < 3)
+PENDING --> PROCESSED : RabbitTemplate.convertAndSend OK\nsmp.card-events / card.<EventSimpleName>\n→ status=PROCESSED, processed_at=now
+PENDING --> FAILED : retry_count >= max-retry-count (3)\n→ status=FAILED (после 3-й неудачной попытки)
+PROCESSED --> [*]
+FAILED --> [*] : больше не выбирается\n(findPending фильтрует только PENDING)
+
+note right of PENDING
+  События (CardOutboxEvent, sealed):
+  CardServiceCreationEvent, CardServicePatchEvent,
+  CardServiceDeletionEvent, CardServiceReserveEvent,
+  CardServiceRollbackEvent, CardServiceBulkUpdateEvent,
+  CardsBatchGeneratedEvent.
+  CardsAmountUpdatedEvent — не CardOutboxEvent,
+  идёт в CardEventListener (лог), не в outbox.
+end note
+
+note bottom of FAILED
+  Конфигурация: app.outbox.interval-ms=1000 (тик процессора),
+  app.outbox.max-retry-count=3.
+  В коде нет отдельного exponential backoff: каждая следующая
+  попытка — на следующем тике планировщика.
+  При недоступности RabbitMQ событие может стать FAILED
+  и не восстановиться автоматически после возврата брокера.
+end note
+
+' --- Верификация по коду ---
+' - services/card-management/src/main/java/com/processing/cardmanagement/models/OutboxEventDataStatus.java:3-7
+' - services/card-management/src/main/java/com/processing/cardmanagement/models/CardOutboxEventData.java:48-104
+' - services/card-management/src/main/java/com/processing/cardmanagement/events/CardOutboxEvent.java
+' - services/card-management/src/main/java/com/processing/cardmanagement/events/CardEventNotifierImpl.java:15-21
+' - services/card-management/src/main/java/com/processing/cardmanagement/services/OutboxProcessor.java:21-26
+' - services/card-management/src/main/java/com/processing/cardmanagement/services/OutboxEventProcessorImpl.java:32-54
+' - services/card-management/src/main/java/com/processing/cardmanagement/repositories/OutboxEventJpaRepository.java
+' - services/card-management/src/main/java/com/processing/cardmanagement/repositories/OutboxJpaAdapter.java
+' - services/card-management/src/main/resources/application.properties:66-67
+' - services/card-management/src/main/resources/db/migration/V5.5__init_outbox_events_table.sql
+@enduml
