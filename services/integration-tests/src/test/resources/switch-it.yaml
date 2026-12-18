@@ -1,0 +1,44 @@
+server:
+  port: 0
+
+spring:
+  autoconfigure:
+    # Switch не имеет своей БД, но на общем classpath модуля лежат JPA/Flyway
+    # (их тянут другие сервисы) — отключаем связанные авто-конфигурации.
+    exclude:
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+      - org.springframework.boot.autoconfigure.orm.jpa.HibernateJpaAutoConfiguration
+      - org.springframework.boot.autoconfigure.flyway.FlywayAutoConfiguration
+  rabbitmq:
+    host: localhost
+    port: 5672
+    username: smp
+    password: smp
+    publisher-confirm-type: correlated
+    publisher-returns: true
+
+switch:
+  version: 1.0.0
+  authorization-url: http://localhost:1
+  logger-url: http://localhost:1
+  merchant-acquirer-url: http://localhost:1
+  http:
+    connect-timeout-ms: 3000
+    auth-read-timeout-ms: 5000
+    logger-read-timeout-ms: 2000
+  retry:
+    max-attempts: 1
+    backoff-ms:
+      - 100
+  circuit-breaker:
+    authorization:
+      failure-rate-threshold: 50
+      sliding-window-size: 10
+      minimum-number-of-calls: 1
+      wait-duration-in-open-state-ms: 1000
+  bin-routing:
+    "400000": ISS001
+    "400001": ISS002
+    "400002": ISS003
+    "400003": ISS004
+    "400004": ISS005

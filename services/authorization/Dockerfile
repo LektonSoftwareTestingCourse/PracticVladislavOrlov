@@ -15,7 +15,7 @@ RUN --mount=type=cache,target=/root/.m2,sharing=locked \
 FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
 
-COPY --from=build /app/authorization/target/authorization-*.jar app.jar
+COPY --from=build /app/authorization/target/authorization-*-exec.jar app.jar
 
 EXPOSE 8080
 

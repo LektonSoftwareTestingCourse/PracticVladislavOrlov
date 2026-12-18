@@ -1,0 +1,23 @@
+server:
+  port: 0
+
+card-management:
+  url: http://localhost:1
+
+services-to-health-check: http://localhost:1
+
+bin-lookup:
+  url: http://localhost:1
+  connect-timeout-ms: 1000
+  read-timeout-ms: 2000
+
+spring:
+  datasource:
+    url: jdbc:postgresql://localhost:1/x
+    username: x
+    password: x
+  jpa:
+    hibernate:
+      ddl-auto: update
+  flyway:
+    enabled: false
